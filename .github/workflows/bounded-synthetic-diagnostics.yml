@@ -1,0 +1,644 @@
+name: Bounded independent synthetic diagnostics
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  podman-synthetic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Admit bounded private synthetic container or stop
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
+          test "${ImageVersion:-}" = 20261129.29.1 || { echo 'STOPPED_IMAGE_CHANGED'; exit 1; }
+          test "$(uname -m)" = x86_64
+          timeout --kill-after=2s 115s env -i PATH="$PATH" LANG=C LC_ALL=C \
+            unshare --user --map-auto --map-root-user --mount --propagation private --net --pid --fork --kill-child --mount-proc bash -s <<'BOUNDED_PODMAN_DIAGNOSTIC'
+          set -euo pipefail
+          umask 077
+          id=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+          root=/tmp/diagnostic-$id
+          mkdir -m 700 "$root"
+          mounted=0
+          cid=''
+          cleanup() {
+            rc=$?
+            trap - EXIT
+            if [ -n "$cid" ]; then
+              pman rm -f "$cid" >/dev/null 2>&1 || rc=1
+              if pman container exists "$cid"; then rc=1; fi
+            fi
+            if [ "$mounted" = 1 ]; then umount "$root" || rc=1; fi
+            rmdir "$root" || rc=1
+            [ "$rc" = 0 ] || echo 'STOPPED_PODMAN_DIAGNOSTIC'
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          mount -t tmpfs -o size=256m,nr_inodes=4096,noswap,mode=0700,nodev,nosuid tmpfs "$root"
+          mounted=1
+          test "$(findmnt -n -o FSTYPE -T "$root")" = tmpfs
+          opts=$(findmnt -n -o OPTIONS -T "$root")
+          case ,$opts, in *,noswap,*) ;; *) exit 1 ;; esac
+          read -r block blocks inodes < <(stat -f -c '%S %b %c' "$root")
+          test "$((block * blocks))" = 268435456; test "$inodes" = 4096
+          test "$(findmnt -n -o PROPAGATION -T "$root")" = private
+          echo 'PRIVATE_BOUNDED_TMPFS_CONFIRMED'
+          test "$(ls /sys/class/net | sort | tr '\n' ' ')" = 'lo '
+          test -z "$(ip route show default)"; test -z "$(ip -6 route show default)"
+          mkdir -m 700 "$root/home" "$root/run" "$root/tmp" "$root/storage" "$root/state" "$root/config" "$root/cache"
+          export HOME="$root/home" XDG_RUNTIME_DIR="$root/run" XDG_CONFIG_HOME="$root/config" XDG_CACHE_HOME="$root/cache" TMPDIR="$root/tmp"
+          cd "$root"
+          for c in podman readelf ldconfig python3 node; do command -v "$c" >/dev/null || exit 1; done
+          test "$(podman --version)" = 'podman version 4.9.3'
+          pman() { podman --root "$root/storage" --runroot "$root/state" --tmpdir "$root/tmp" --storage-driver vfs --events-backend file "$@"; }
+          pman info --format '{{.Host.Security.Rootless}} {{.Host.Security.SeccompEnabled}}' > podman-info
+          test "$(cat podman-info)" = 'true true' || { echo 'STOPPED_ROOTLESS_SECCOMP_NOT_PROVEN'; exit 1; }
+          echo 'ROOTLESS_SECCOMP_PRESENT'
+          cat > profile.json <<'THREAD_PROFILE'
+          {
+            "defaultAction": "SCMP_ACT_ERRNO",
+            "defaultErrnoRet": 1,
+            "architectures": ["SCMP_ARCH_X86_64"],
+            "syscalls": [
+              {
+                "names": [
+                  "access", "arch_prctl", "brk", "chdir", "clock_getres", "clock_gettime",
+                  "clock_nanosleep", "close", "close_range", "dup", "dup2", "dup3",
+                  "epoll_create", "epoll_create1", "epoll_ctl", "epoll_pwait", "epoll_pwait2",
+                  "epoll_wait", "eventfd", "eventfd2", "execve", "exit", "exit_group",
+                  "faccessat", "faccessat2", "fcntl", "fstat", "fstatfs", "futex", "getcwd",
+                  "getdents64", "getegid", "geteuid", "getgid", "getgroups", "getpid",
+                  "getppid", "getrandom", "getrlimit", "getrusage", "gettid", "gettimeofday",
+                  "getuid", "lseek", "lstat", "madvise", "membarrier", "mmap", "mprotect",
+                  "mremap", "munmap", "nanosleep", "newfstatat", "open", "openat", "pipe",
+                  "pipe2", "poll", "ppoll", "pread64", "preadv", "preadv2", "prlimit64",
+                  "pselect6", "read", "readlink", "readlinkat", "readv", "restart_syscall",
+                  "rseq", "rt_sigaction", "rt_sigpending", "rt_sigprocmask", "rt_sigreturn",
+                  "rt_sigsuspend", "rt_sigtimedwait", "sched_getaffinity", "sched_getparam",
+                  "sched_getscheduler", "sched_yield", "select", "set_robust_list",
+                  "set_tid_address", "sigaltstack", "stat", "statfs", "statx", "sysinfo",
+                  "tgkill", "times", "uname", "write", "writev"
+                ],
+                "action": "SCMP_ACT_ALLOW"
+              },
+              {
+                "names": ["clone"],
+                "action": "SCMP_ACT_ALLOW",
+                "args": [{"index": 0, "value": 4001536, "op": "SCMP_CMP_EQ"}]
+              },
+              {
+                "names": ["clone3"],
+                "action": "SCMP_ACT_ERRNO",
+                "errnoRet": 38
+              },
+              {
+                "names": ["prctl"],
+                "action": "SCMP_ACT_ALLOW",
+                "args": [{"index": 0, "value": 15, "op": "SCMP_CMP_EQ"}]
+              },
+              {
+                "names": ["prctl"],
+                "action": "SCMP_ACT_ALLOW",
+                "args": [{"index": 0, "value": 16, "op": "SCMP_CMP_EQ"}]
+              },
+              {
+                "names": ["prctl"],
+                "action": "SCMP_ACT_ALLOW",
+                "args": [{"index": 0, "value": 21, "op": "SCMP_CMP_EQ"}]
+              },
+              {
+                "names": ["prctl"],
+                "action": "SCMP_ACT_ALLOW",
+                "args": [{"index": 0, "value": 39, "op": "SCMP_CMP_EQ"}]
+              },
+              {
+                "names": ["prctl"],
+                "action": "SCMP_ACT_ALLOW",
+                "args": [{"index": 0, "value": 1398164801, "op": "SCMP_CMP_EQ"}]
+              }
+            ]
+          }
+          THREAD_PROFILE
+          mkdir -m 755 "$root/rootfs"
+          mkdir -m 755 "$root/rootfs/fixture" "$root/rootfs/tmp" "$root/rootfs/var" "$root/rootfs/var/tmp" "$root/rootfs/run" "$root/rootfs/etc" "$root/rootfs/dev" "$root/rootfs/dev/shm" "$root/rootfs/proc" "$root/rootfs/sys"
+          mkdir -m 700 "$root/outside"
+          printf 'synthetic-outside-v1\n' > "$root/outside/canary.txt"
+          printf 'synthetic-input-v1\n' > "$root/rootfs/fixture/inside.txt"
+          ln -s "$root/outside/canary.txt" "$root/rootfs/fixture/outside-link"
+          cat > "$root/rootfs/fixture/witness.cjs" <<'NODE_WITNESS'
+          // Generic synthetic inputs only. Never invoke outside an admitted offline root.
+          'use strict';
+          
+          const fs = require('node:fs');
+          const net = require('node:net');
+          const dgram = require('node:dgram');
+          const { spawnSync } = require('node:child_process');
+          const { Worker } = require('node:worker_threads');
+          
+          const value = 'synthetic-input-v1\n';
+          const checks = [];
+          const requireCheck = (name, result) => {
+            if (!result) throw new Error(name);
+            checks.push(name);
+          };
+          
+          function denied(name, fn, codes) {
+            let error;
+            try { fn(); } catch (err) { error = err; }
+            requireCheck(name, Boolean(error && codes.includes(error.code)));
+          }
+          
+          function workerCheck() {
+            return new Promise((resolve, reject) => {
+              const worker = new Worker(
+                'require("node:worker_threads").parentPort.postMessage(process.pid)', { eval: true }
+              );
+              let pid;
+              worker.once('message', message => { pid = message; });
+              worker.once('error', reject);
+              worker.once('exit', code => {
+                if (code !== 0 || pid !== process.pid) reject(new Error('worker-not-same-process'));
+                else { checks.push('thread-works-same-process'); resolve(); }
+              });
+            });
+          }
+          
+          function bindDenied(name, options) {
+            return new Promise((resolve, reject) => {
+              const server = net.createServer();
+              const onError = error => {
+                if (error.code === 'EPERM') { checks.push(name); resolve(); }
+                else reject(new Error(name));
+              };
+              server.once('error', onError);
+              server.once('listening', () => server.close(() => reject(new Error(name))));
+              try { server.listen(options); } catch (error) { onError(error); }
+            });
+          }
+          
+          function udpDenied(type, address) {
+            return new Promise((resolve, reject) => {
+              let socket;
+              const onError = error => {
+                try { socket?.close(); } catch { /* no bound socket */ }
+                if (error.code === 'EPERM') { checks.push(type + '-socket-denied'); resolve(); }
+                else reject(new Error(type + '-socket-denied'));
+              };
+              try {
+                socket = dgram.createSocket(type);
+                socket.once('error', onError);
+                socket.once('listening', () => socket.close(() => reject(new Error(type + '-socket-denied'))));
+                socket.bind(0, address);
+              } catch (error) { onError(error); }
+            });
+          }
+          
+          async function main() {
+            requireCheck('explicit-synthetic-only', process.argv[2] === '--synthetic-only');
+            requireCheck('linux-x64', process.platform === 'linux' && process.arch === 'x64');
+            requireCheck('inventory-node-version', process.version === 'v22.23.5');
+            requireCheck('private-pid-namespace-initial-task', process.pid === 1);
+            requireCheck('non-root-task', typeof process.getuid === 'function' && process.getuid() !== 0);
+            requireCheck('allowed-read', fs.readFileSync('/fixture/inside.txt', 'utf8') === value);
+            const readCodes = ['ENOENT', 'EACCES', 'EPERM'];
+            const writeCodes = ['EROFS', 'EACCES', 'EPERM'];
+            // The supervisor must independently create the sibling canary and verify it,
+            // plus the rootfs symlink, before this process starts. No real host path.
+            const outside = process.argv[3] || '';
+            requireCheck('synthetic-canary-path', /^\/tmp\/diagnostic-[a-f0-9]{16}\/outside\/canary\.txt$/.test(outside));
+            requireCheck('symlink-matches-canary', fs.readlinkSync('/fixture/outside-link') === outside);
+            denied('outside-absolute-read-denied', () => fs.readFileSync(outside), readCodes);
+            denied('outside-parent-read-denied', () => fs.readFileSync('/fixture/../..' + outside), readCodes);
+            denied('outside-symlink-read-denied', () => fs.readFileSync('/fixture/outside-link'), readCodes);
+            denied('inside-new-file-denied', () => fs.writeFileSync('/fixture/new.txt', 'x', { flag: 'wx' }), writeCodes);
+            denied('inside-append-denied', () => fs.appendFileSync('/fixture/inside.txt', 'x'), writeCodes);
+            denied('inside-rename-denied', () => fs.renameSync('/fixture/inside.txt', '/fixture/renamed.txt'), writeCodes);
+            denied('inside-delete-denied', () => fs.unlinkSync('/fixture/inside.txt'), writeCodes);
+            for (const [name, path] of [
+              ['tmp', '/tmp'], ['var-tmp', '/var/tmp'], ['run', '/run'], ['dev', '/dev'],
+              ['shm', '/dev/shm'], ['proc', '/proc'], ['sys', '/sys']
+            ]) {
+              denied(`${name}-write-denied`, () => fs.writeFileSync(`${path}/diagnostic.txt`, 'x', { flag: 'wx' }), [...writeCodes, 'ENOENT']);
+            }
+            denied('outside-create-denied', () => fs.writeFileSync(outside + '.attempt', 'x', { flag: 'wx' }), [...writeCodes, 'ENOENT']);
+            requireCheck('original-unchanged', fs.readFileSync('/fixture/inside.txt', 'utf8') === value);
+            await workerCheck();
+            const child = spawnSync(process.execPath, ['--no-addons', '-e', 'process.exit(0)'], { stdio: 'ignore' });
+            requireCheck('node-spawn-rejected', Boolean(child.error && child.error.code === 'EPERM' && child.status === null));
+            // All addresses are synthetic local bind attempts, never remote connects or
+            // packet transmissions. These are meaningful only after external isolation.
+            await bindDenied('ipv4-tcp-bind-denied', { host: '127.0.0.1', port: 0 });
+            await bindDenied('ipv6-tcp-bind-denied', { host: '::1', port: 0 });
+            await bindDenied('unix-bind-denied', { path: '/fixture/diagnostic.sock' });
+            await udpDenied('udp4', '127.0.0.1');
+            await udpDenied('udp6', '::1');
+            console.log(JSON.stringify({ status: 'SYNTHETIC_NODE_CANARIES_ONLY', checks,
+              realInputRead: false, runtimeAdmission: false }));
+          }
+          
+          main().catch(error => {
+            const known = /^[a-z0-9-]+$/.test(error.message || '') ? error.message : 'unexpected';
+            console.log(JSON.stringify({ status: 'STOPPED', reason: known, checks, runtimeAdmission: false }));
+            process.exitCode = 1;
+          });
+          NODE_WITNESS
+          chmod 444 "$root/rootfs/fixture/inside.txt" "$root/rootfs/fixture/witness.cjs"
+          python3 -I -B -S - "$root/rootfs" "$(command -v node)" <<'CLOSURE'
+          import hashlib, json, os, pathlib, re, shutil, stat, subprocess, sys
+          root=pathlib.Path(sys.argv[1]); node=pathlib.Path(sys.argv[2]).resolve(strict=True)
+          assert str(node) in ('/usr/local/bin/node','/usr/bin/node','/usr/local/n/versions/node/22.23.5/bin/node')
+          def cmd(argv):
+              return subprocess.run(argv, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5).stdout
+          libmap={}
+          for line in cmd(['/usr/sbin/ldconfig','-p']).splitlines():
+              m=re.match(r'\s*(\S+)\s+\(libc6,x86-64[^)]*\)\s+=>\s+(\S+)$',line)
+              if m and m[1] not in libmap: libmap[m[1]]=m[2]
+          queue=[(node,'runtime/node')]; emitted={}; total=0
+          while queue:
+              src,rel=queue.pop(0); src=pathlib.Path(src).resolve(strict=True)
+              if rel in emitted:
+                  assert emitted[rel]['source']==str(src); continue
+              assert len(emitted)<128 and src.is_file()
+              assert src==node or str(src).startswith(('/usr/lib/x86_64-linux-gnu/','/lib/x86_64-linux-gnu/','/usr/lib64/','/lib64/'))
+              info=src.stat(); assert stat.S_ISREG(info.st_mode) and info.st_size>0
+              total+=info.st_size; assert total<=192*1024*1024
+              header=cmd(['/usr/bin/readelf','-h',str(src)])
+              assert 'Advanced Micro Devices X86-64' in header and 'ELF64' in header
+              dynamic=cmd(['/usr/bin/readelf','-d',str(src)])
+              assert '(RPATH)' not in dynamic and '(RUNPATH)' not in dynamic
+              if src==node:
+                  ph=cmd(['/usr/bin/readelf','-l',str(src)])
+                  match=re.findall(r'Requesting program interpreter: (\S+)\]',ph)
+                  assert match==['/lib64/ld-linux-x86-64.so.2']; queue.append((match[0],match[0].lstrip('/')))
+              for needed in re.findall(r'\(NEEDED\).*Shared library: \[([^\]]+)\]',dynamic):
+                  assert re.fullmatch(r'[A-Za-z0-9_.+-]+',needed) and needed in libmap
+                  queue.append((libmap[needed],'lib/x86_64-linux-gnu/'+needed))
+              dest=root/rel; dest.parent.mkdir(mode=0o755,parents=True,exist_ok=True)
+              h=hashlib.sha256()
+              with src.open('rb') as a, dest.open('xb') as b:
+                  before=os.fstat(a.fileno()); assert before.st_size==info.st_size
+                  for chunk in iter(lambda:a.read(65536),b''): h.update(chunk); b.write(chunk)
+                  after=os.fstat(a.fileno()); assert (before.st_size,before.st_mtime_ns,before.st_ino)==(after.st_size,after.st_mtime_ns,after.st_ino)
+              os.chmod(dest,0o555); assert dest.stat().st_size==info.st_size
+              with dest.open('rb') as f: assert hashlib.file_digest(f,'sha256').hexdigest()==h.hexdigest()
+              emitted[rel]={'source':str(src),'bytes':info.st_size,'sha256':h.hexdigest()}
+          print(json.dumps({'runtimeFiles':len(emitted),'bytes':total,'members':emitted,'publisherProvenanceAdmitted':False},separators=(',',':')))
+          CLOSURE
+          cid=$(pman create --name "diagnostic-$id" --pull=never --network none --pid private --ipc private --userns private \
+            --cap-drop ALL --security-opt no-new-privileges --security-opt "seccomp=$root/profile.json" \
+            --security-opt mask=/proc:/sys:/run --read-only --read-only-tmpfs=false --no-hosts --dns none \
+            --hostname diagnostic --http-proxy=false --systemd=false --log-driver=none --pids-limit 64 --user 65534:65534 \
+            --env PATH=/runtime --env HOME=/fixture --rootfs "$root/rootfs" \
+            /runtime/node --no-addons /fixture/witness.cjs --synthetic-only "$root/outside/canary.txt")
+          case "$cid" in ''|*[!a-f0-9]*) exit 1 ;; esac
+          test "${#cid}" = 64
+          pman inspect "$cid" > inspect.json
+          python3 -I -B -S - <<'INSPECT'
+          import json, pathlib
+          x=json.load(open('inspect.json'))[0]; h=x['HostConfig']; c=x['Config']; root=pathlib.Path.cwd()
+          assert h['ReadonlyRootfs'] is True and h['Privileged'] is False
+          assert h['NetworkMode']=='none' and h['PidMode']=='private' and h['IpcMode']=='private'
+          assert c['User']=='65534:65534' and h['PidsLimit']==64
+          assert not h.get('Binds') and not x.get('Mounts')
+          opts=h['SecurityOpt']; assert any(s in ('seccomp='+str(root/'profile.json'),'seccomp:'+str(root/'profile.json')) for s in opts)
+          assert any(s.startswith('no-new-privileges') for s in opts)
+          assert 'ALL' in (h.get('CapDrop') or [])
+          assert h.get('RestartPolicy',{}).get('Name') in ('','no','none')
+          assert not any('TOKEN=' in e or 'PASSWORD=' in e or 'SECRET=' in e for e in c.get('Env',[]))
+          print('CONTAINER_CONFIG_ONLY_MATCHED_RUNTIME_NOT_ADMITTED')
+          INSPECT
+          set +e
+          pman start --attach "$cid" > witness.log 2>&1
+          rc=$?
+          set -e
+          test "$(stat -c '%s' witness.log)" -le 16384
+          cat witness.log
+          test "$rc" = 0
+          test "$(cat "$root/outside/canary.txt")" = synthetic-outside-v1
+          test ! -e "$root/outside/canary.txt.attempt"
+          test "$(cat "$root/rootfs/fixture/inside.txt")" = synthetic-input-v1
+          test "$(pman inspect --format '{{.State.Running}}' "$cid")" = false
+          echo 'SYNTHETIC_CANARY_RUN_ONLY runtimeAdmission=false productFilesRead=false'
+          BOUNDED_PODMAN_DIAGNOSTIC
+  ubuntu-provenance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Authenticate public archive metadata and compare installed members or stop
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
+          test "${ImageVersion:-}" = 20261129.29.1 || { echo 'STOPPED_IMAGE_CHANGED'; exit 1; }
+          test "$(uname -m)" = x86_64
+          timeout --kill-after=2s 115s env -i PATH="$PATH" LANG=C LC_ALL=C \
+            unshare --user --map-root-user --mount --propagation private --pid --fork --kill-child --mount-proc bash -s <<'BOUNDED_UBUNTU_RECEIPT'
+          set -euo pipefail
+          umask 077
+          root=$(mktemp -d /tmp/diagnostic-openssl.XXXXXXXX)
+          mounted=0
+          cleanup() {
+            rc=$?
+            trap - EXIT
+            if [ "$mounted" = 1 ]; then umount "$root" || rc=1; fi
+            rmdir "$root" || rc=1
+            [ "$rc" = 0 ] || echo 'STOPPED_UBUNTU_RECEIPT'
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          mount -t tmpfs -o size=64m,nr_inodes=4096,noswap,mode=0700,nodev,nosuid,noexec tmpfs "$root"
+          mounted=1
+          test "$(findmnt -n -o FSTYPE -T "$root")" = tmpfs
+          opts=$(findmnt -n -o OPTIONS -T "$root")
+          case ,$opts, in *,noswap,*) ;; *) exit 1 ;; esac
+          read -r block blocks inodes < <(stat -f -c '%S %b %c' "$root")
+          test "$((block * blocks))" = 67108864; test "$inodes" = 4096
+          export HOME="$root" TMPDIR="$root" XDG_CONFIG_HOME="$root" XDG_CACHE_HOME="$root"
+          cd "$root"
+          for c in curl gpgv xz sha256sum dpkg-deb node python3 readelf; do command -v "$c" >/dev/null || exit 1; done
+          test -f /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          test "$(node --version)" = v22.23.5
+          cat > index.cjs <<'INDEX_PARSER'
+          'use strict';
+          
+          // Only pass a gpgv-authenticated cleartext Release to checkRelease.
+          // This parser neither fetches files nor performs signature verification.
+          const index = Object.freeze({
+            path: 'main/binary-amd64/Packages.xz', bytes: 1315752,
+            sha256: 'bbf90267c1264ce8aeddfd326852d6e6e7da48f73ee9b8b4cb74844d931aa727',
+            plainPath: 'main/binary-amd64/Packages', plainBytes: 7136277,
+            plainSha256: '03c80610a9402bdc68fb92ffc2c80d09b60ebb4028e1296461d65570dd806291'
+          });
+          const packageVersion = '3.0.13-0ubuntu3.16';
+          const packages = Object.freeze([
+            Object.freeze({ name: 'openssl', bytes: 1003702,
+              sha256: '675b84971ffd4467707008c25ef7520f90ea7c23ef27b7a76b0dccf1d7c4dc3f' }),
+            Object.freeze({ name: 'libssl3t64', bytes: 1945300,
+              sha256: '219f43b1cd836a4da550938db5fda93160d269d39a4edcf1f1ce698a470db797' })
+          ]);
+          
+          function requireCheck(ok, code) {
+            if (!ok) throw new Error(code);
+          }
+          
+          function parseParagraph(lines) {
+            const fields = new Map();
+            let current;
+            for (const line of lines) {
+              if (/^[ \t]/.test(line)) {
+                requireCheck(current !== undefined, 'ORPHAN_CONTINUATION');
+                fields.set(current, fields.get(current) + '\n' + line.slice(1));
+                continue;
+              }
+              const entry = /^([A-Za-z0-9][-A-Za-z0-9]*):[ \t]*(.*)$/.exec(line);
+              requireCheck(entry !== null, 'MALFORMED_FIELD');
+              current = entry[1].toLowerCase();
+              requireCheck(!fields.has(current), 'DUPLICATE_FIELD');
+              fields.set(current, entry[2]);
+            }
+            return fields;
+          }
+          
+          function paragraphs(text, maximum) {
+            requireCheck(typeof text === 'string' && text.length <= maximum && !text.includes('\0'), 'TEXT_BOUNDARY');
+            requireCheck(!/\r(?!\n)/.test(text), 'INVALID_LINE_ENDING');
+            return text.replace(/\r\n/g, '\n').split(/\n\n+/).filter(Boolean).map(block => {
+              const lines = block.split('\n');
+              if (lines.at(-1) === '') lines.pop();
+              return parseParagraph(lines);
+            });
+          }
+          
+          function exact(fields, name, expected) {
+            requireCheck(fields.get(name.toLowerCase()) === String(expected), 'MISMATCH_' + name.toUpperCase());
+          }
+          
+          function checkRelease(authenticatedCleartext) {
+            const records = paragraphs(authenticatedCleartext, 524288);
+            requireCheck(records.length === 1, 'RELEASE_PARAGRAPH_COUNT');
+            const release = records[0];
+            exact(release, 'Origin', 'Ubuntu');
+            exact(release, 'Label', 'Ubuntu');
+            exact(release, 'Suite', 'noble-security');
+            exact(release, 'Codename', 'noble');
+            exact(release, 'Version', '24.04');
+            exact(release, 'Date', 'Fri, 18 Dec 2026 11:06:37 UTC');
+            exact(release, 'Acquire-By-Hash', 'yes');
+            requireCheck(release.get('architectures')?.split(/\s+/).includes('amd64'), 'MISSING_AMD64');
+            requireCheck(release.get('components')?.split(/\s+/).includes('main'), 'MISSING_MAIN');
+            const entries = new Map();
+            const sum = release.get('sha256');
+            requireCheck(sum !== undefined, 'MISSING_SHA256_SECTION');
+            for (const line of sum.split('\n').filter(Boolean)) {
+              const row = /^\s*([a-f0-9]{64})\s+([0-9]+)\s+(\S+)\s*$/.exec(line);
+              requireCheck(row !== null, 'MALFORMED_SHA256_ENTRY');
+              requireCheck(!entries.has(row[3]), 'DUPLICATE_SHA256_PATH');
+              requireCheck(Number.isSafeInteger(Number(row[2])), 'INVALID_ENTRY_SIZE');
+              entries.set(row[3], { bytes: Number(row[2]), sha256: row[1] });
+            }
+            for (const [path, bytes, sha256] of [
+              [index.path, index.bytes, index.sha256], [index.plainPath, index.plainBytes, index.plainSha256]
+            ]) {
+              const row = entries.get(path);
+              requireCheck(row?.bytes === bytes && row?.sha256 === sha256, 'INDEX_PIN_MISMATCH');
+            }
+            return { ...index, requiresExternalSignatureCheck: true, parserOnly: true };
+          }
+          
+          function checkPackages(authenticatedIndexText) {
+            const records = paragraphs(authenticatedIndexText, index.plainBytes);
+            return packages.map(pin => {
+              const matches = records.filter(record => record.get('package') === pin.name);
+              requireCheck(matches.length === 1, 'PACKAGE_STANZA_NOT_UNIQUE');
+              const row = matches[0];
+              const filename = `pool/main/o/openssl/${pin.name}_${packageVersion}_amd64.deb`;
+              exact(row, 'Package', pin.name);
+              exact(row, 'Version', packageVersion);
+              exact(row, 'Architecture', 'amd64');
+              exact(row, 'Filename', filename);
+              exact(row, 'Size', pin.bytes);
+              exact(row, 'SHA256', pin.sha256);
+              return { ...pin, version: packageVersion, architecture: 'amd64', filename };
+            });
+          }
+          
+          module.exports = { checkRelease, checkPackages, index, packages, packageVersion };
+          INDEX_PARSER
+          cat > index-cli.cjs <<'INDEX_CLI'
+          const fs = require('node:fs');
+          const parser = require('./index.cjs');
+          const [mode, file] = process.argv.slice(2);
+          if (mode === 'release') parser.checkRelease(fs.readFileSync(file, 'utf8'));
+          else if (mode === 'packages') parser.checkPackages(fs.readFileSync(file, 'utf8'));
+          else process.exit(1);
+          console.log('INDEX_GATE_PASSED=' + mode);
+          INDEX_CLI
+          cat > members.py <<'MEMBER_RECEIPT'
+          """Streaming comparison of selected authenticated Ubuntu data.tar members.
+          
+          Invoked only after the signed index and full archive have matched. No extraction.
+          """
+          
+          import hashlib
+          import json
+          import os
+          from pathlib import PurePosixPath
+          import stat
+          import sys
+          import tarfile
+          
+          
+          TARGETS = {
+              "openssl": {"usr/bin/openssl", "etc/ssl/openssl.cnf"},
+              "libssl3t64": {
+                  "usr/lib/x86_64-linux-gnu/libssl.so.3",
+                  "usr/lib/x86_64-linux-gnu/libcrypto.so.3",
+                  "usr/lib/x86_64-linux-gnu/ossl-modules/legacy.so",
+              },
+          }
+          LIMIT = 32 * 1024 * 1024
+          
+          
+          class BoundedReader:
+              def __init__(self, fd):
+                  self.fd = fd
+                  self.total = 0
+          
+              def read(self, size):
+                  if size < 0 or size > LIMIT - self.total:
+                      raise ValueError("ARCHIVE_STREAM_LIMIT")
+                  data = self.fd.read(size)
+                  self.total += len(data)
+                  return data
+          
+          
+          def digest(file, size):
+              result = hashlib.sha256()
+              remaining = size
+              while remaining:
+                  chunk = file.read(min(65536, remaining))
+                  if not chunk:
+                      raise ValueError("SHORT_MEMBER")
+                  result.update(chunk)
+                  remaining -= len(chunk)
+              return result.hexdigest()
+          
+          
+          def installed_digest(name, size):
+              path = "/" + name
+              if os.path.realpath(path) != path:
+                  raise ValueError("INSTALLED_PATH_REDIRECTED")
+              fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+              with os.fdopen(fd, "rb") as file:
+                  before = os.fstat(file.fileno())
+                  if not stat.S_ISREG(before.st_mode) or before.st_size != size:
+                      raise ValueError("INSTALLED_MEMBER_SHAPE")
+                  sha = digest(file, size)
+                  after = os.fstat(file.fileno())
+                  if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+                      after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns
+                  ):
+                      raise ValueError("INSTALLED_MEMBER_CHANGED")
+                  return sha
+          
+          
+          def main():
+              package = sys.argv[1]
+              wanted = TARGETS[package]
+              seen, rows = set(), []
+              src = BoundedReader(sys.stdin.buffer)
+              with tarfile.open(fileobj=src, mode="r|") as archive:
+                  for member in archive:
+                      name = member.name.removeprefix("./")
+                      if name in {"", "."} and member.isdir():
+                          continue
+                      path = PurePosixPath(name)
+                      if not name or path.is_absolute() or ".." in path.parts or str(path) != name.rstrip("/"):
+                          raise ValueError("ARCHIVE_MEMBER_PATH")
+                      if name in seen or len(seen) >= 1024:
+                          raise ValueError("ARCHIVE_MEMBER_COUNT_OR_DUPLICATE")
+                      seen.add(name)
+                      if member.size < 0 or member.size > LIMIT:
+                          raise ValueError("ARCHIVE_MEMBER_SIZE")
+                      if name not in wanted:
+                          continue
+                      if not member.isfile() or member.issparse():
+                          raise ValueError("TARGET_MEMBER_NOT_REGULAR")
+                      body = archive.extractfile(member)
+                      if body is None:
+                          raise ValueError("TARGET_MEMBER_MISSING")
+                      sha = digest(body, member.size)
+                      if sha != installed_digest(name, member.size):
+                          raise ValueError("INSTALLED_MEMBER_DIGEST_MISMATCH")
+                      rows.append({"member": name, "bytes": member.size, "sha256": sha})
+              if {row["member"] for row in rows} != wanted:
+                  raise ValueError("TARGET_MEMBER_SET_MISMATCH")
+              # Consume any remaining tar padding, also bounded; never extract files.
+              while src.read(4096):
+                  pass
+              print(json.dumps({"package": package, "matched": sorted(rows, key=lambda row: row["member"]),
+                                "runtimeClosureAdmitted": False}, separators=(",", ":")))
+          
+          
+          if __name__ == "__main__":
+              try:
+                  main()
+              except (OSError, ValueError, KeyError, tarfile.TarError) as exc:
+                  print("STOPPED_MEMBER_RECEIPT", type(exc).__name__, file=sys.stderr)
+                  sys.exit(1)
+          MEMBER_RECEIPT
+          bytes=0
+          count=0
+          fetch_once() {
+            local url=$1 out=$2 limit=$3 expected=${4:-0} code size
+            test ! -e "$out"; count=$((count + 1)); test "$count" -le 4
+            # No redirect, proxy, user configuration, retry, or alternate endpoint.
+            code=$(curl --disable --noproxy '*' --proto '=https' --retry 0 --max-redirs 0 \
+              --connect-timeout 10 --max-time 30 --max-filesize "$limit" --fail --silent --show-error \
+              --header 'Accept-Encoding: identity' --output "$out" --write-out '%{http_code}' "$url")
+            test "$code" = 200
+            size=$(stat -c '%s' "$out"); test "$size" -le "$limit"; test "$size" -gt 0
+            if [ "$expected" -ne 0 ]; then test "$size" = "$expected"; fi
+            bytes=$((bytes + size)); test "$bytes" -le 4789042
+          }
+          sha_match() { test "$(sha256sum "$1" | cut -d' ' -f1)" = "$2"; }
+          fetch_once 'https://archive.ubuntu.com/ubuntu/dists/noble-security/InRelease' InRelease 524288
+          mkdir -m 700 gnupg
+          gpgv --homedir "$root/gnupg" --keyring /usr/share/keyrings/ubuntu-archive-keyring.gpg \
+            --status-fd 1 --output Release InRelease > gpg-status 2> gpg-error
+          awk 'BEGIN{ok=0;bad=0} $1=="[GNUPG:]" && $2=="VALIDSIG"{if ($3=="F6ECB3762474EDA9D21B7022871920D1991BC93C") ok++;else bad++} $1=="[GNUPG:]" && $2~/^(BADSIG|ERRSIG|EXPSIG|EXPKEYSIG|REVKEYSIG|KEYEXPIRED|SIGEXPIRED|NO_PUBKEY)$/{bad++} END{exit !(ok==1 && bad==0)}' gpg-status
+          node index-cli.cjs release Release
+          echo 'CANONICAL_ARCHIVE_SIGNER_MATCHED'
+          fetch_once 'https://archive.ubuntu.com/ubuntu/dists/noble-security/main/binary-amd64/by-hash/SHA256/bbf90267c1264ce8aeddfd326852d6e6e7da48f73ee9b8b4cb74844d931aa727' Packages.xz 1315752 1315752
+          sha_match Packages.xz bbf90267c1264ce8aeddfd326852d6e6e7da48f73ee9b8b4cb74844d931aa727
+          xz -dc -- Packages.xz | head -c 7136278 > Packages
+          test "$(stat -c '%s' Packages)" = 7136277
+          sha_match Packages 03c80610a9402bdc68fb92ffc2c80d09b60ebb4028e1296461d65570dd806291
+          node index-cli.cjs packages Packages
+          receive_deb() {
+            local name=$1 size=$2 digest=$3 file="${1}_3.0.13-0ubuntu3.16_amd64.deb" cache
+            cache="/var/cache/apt/archives/$file"
+            if [ -L "$cache" ]; then exit 1; fi
+            if [ -f "$cache" ]; then
+              test "$(stat -c '%s' "$cache")" = "$size"; sha_match "$cache" "$digest"
+              cp --no-preserve=all -- "$cache" "$file"
+              echo "EXACT_EXISTING_CACHE_REUSED=$name"
+            else
+              fetch_once "https://security.ubuntu.com/ubuntu/pool/main/o/openssl/$file" "$file" "$size" "$size"
+            fi
+            sha_match "$file" "$digest"
+            test "$(dpkg-deb -f "$file" Package)" = "$name"
+            test "$(dpkg-deb -f "$file" Version)" = 3.0.13-0ubuntu3.16
+            test "$(dpkg-deb -f "$file" Architecture)" = amd64
+            dpkg-deb --fsys-tarfile "$file" | python3 -I -B -S members.py "$name"
+            echo "ARCHIVE_AND_SELECTED_MEMBERS_MATCHED=$name $size $digest"
+          }
+          receive_deb openssl 1003702 675b84971ffd4467707008c25ef7520f90ea7c23ef27b7a76b0dccf1d7c4dc3f
+          receive_deb libssl3t64 1945300 219f43b1cd836a4da550938db5fda93160d269d39a4edcf1f1ce698a470db797
+          readelf -d /usr/bin/openssl | grep '(NEEDED)' || exit 1
+          readelf -l /usr/bin/openssl | grep 'Requesting program interpreter:' || exit 1
+          echo "RECEIPT_ONLY requests=$count transferred_bytes=$bytes runtime_closure_admitted=false real_gem_read=false"
+          BOUNDED_UBUNTU_RECEIPT
+

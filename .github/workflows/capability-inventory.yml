@@ -1,0 +1,45 @@
+name: Isolated runner capability inventory
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  capability-inventory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Read only platform and installed capability metadata
+        shell: bash
+        run: |
+          set -eu
+          export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+          printf 'arch='; uname -m
+          printf 'kernel='; uname -r
+          printf 'image=%s\n' "${ImageVersion:-unknown}"
+          for tool in openssl dpkg-query unshare bwrap setpriv timeout systemd-run quota projectquota xfs_quota; do
+            if command -v "$tool" >/dev/null 2>&1; then
+              printf '%s=present\n' "$tool"
+            else
+              printf '%s=absent\n' "$tool"
+            fi
+          done
+          if [ -x /usr/bin/openssl ]; then
+            sha256sum /usr/bin/openssl
+            dpkg-query -W -f='${Package} ${Version} ${Architecture}\n' openssl libssl3t64 || true
+            dpkg-query -S /usr/bin/openssl || true
+            if dpkg --verify openssl libssl3t64; then
+              printf 'local_package_check=completed_not_publisher_proof\n'
+            else
+              printf 'local_package_check=failed\n'
+            fi
+          fi
+          for key in kernel.unprivileged_userns_clone user.max_user_namespaces; do
+            sysctl -n "$key" 2>/dev/null || printf '%s=unknown\n' "$key"
+          done
+          if [ -r /sys/fs/cgroup/cgroup.controllers ]; then
+            printf 'cgroup_v2_controller_names='; cat /sys/fs/cgroup/cgroup.controllers
+          else
+            printf 'cgroup_v2_controller_names=unknown\n'
+          fi
+          printf 'workspace_mount_type='; findmnt -n -o FSTYPE -T / || true
+          printf 'isolation_enforcement=not_tested\n'
+          printf 'real_source_or_archive_read=false\n'
